@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APK Decompiler</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#15181d;--card:#fff;--line:#d9dde3;--accent:#0a7d5a;--err:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#101316;--fg:#e8ebef;--card:#181c20;--line:#2b3138;--accent:#3ddc97;--err:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif;max-width:560px;margin-inline:auto}
+h1{font-size:1.4rem;margin:8px 0 16px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:.85rem;margin:10px 0 4px}
+input{width:100%;padding:11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:600 1rem system-ui;cursor:pointer}
+button:disabled{opacity:.5}
+#log{white-space:pre-wrap;font:.85rem/1.5 ui-monospace,monospace}
+.err{color:var(--err)}
+a{color:var(--accent)}
+small{opacity:.7}
+</style>
+</head>
+<body>
+<h1>APK Decompiler</h1>
+<section>
+  <label for="tok">GitHub token (repo scope)</label>
+  <input id="tok" type="password" autocomplete="off">
+  <label for="repo">Repository (owner/name)</label>
+  <input id="repo" placeholder="mntgxo/apk-decompiler">
+  <label for="apk">APK file</label>
+  <input id="apk" type="file" accept=".apk">
+  <button id="go">Upload and decompile</button>
+  <small>Token and repo are saved only in this browser. Files over ~50 MB may fail via the GitHub API.</small>
+</section>
+<section><div id="log">Waiting for an APK.</div></section>
+<script>
+const $ = id => document.getElementById(id), log = m => $('log').innerHTML = m;
+try { $('tok').value = localStorage.tok || ''; $('repo').value = localStorage.repo || ''; } catch(e){}
+const gh = (path, opt = {}) => fetch('https://api.github.com' + path, {
+  ...opt, headers: {Authorization: 'Bearer ' + $('tok').value.trim(), Accept: 'application/vnd.github+json', ...(opt.headers||{})}
+});
+const b64 = f => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = no; r.readAsDataURL(f); });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+$('go').onclick = async () => {
+  const f = $('apk').files[0], repo = $('repo').value.trim();
+  if (!f || !repo || !$('tok').value) return log('<span class="err">Enter token, repository and choose an APK.</span>');
+  try { localStorage.tok = $('tok').value; localStorage.repo = repo; } catch(e){}
+  $('go').disabled = true;
+  try {
+    log('Reading file…');
+    const content = await b64(f), path = 'apks/' + f.name.replace(/[^\w.\-]/g, '_');
+    const ex = await gh(`/repos/${repo}/contents/${path}`);
+    const sha = ex.ok ? (await ex.json()).sha : undefined;
+    log('Uploading to GitHub…');
+    const up = await gh(`/repos/${repo}/contents/${path}`, {method: 'PUT', body: JSON.stringify({message: 'Add ' + f.name, content, sha})});
+    if (!up.ok) throw new Error('Upload failed: ' + (await up.json()).message);
+    const t0 = Date.now() - 60000;
+    log('Uploaded. Waiting for the decompile job…');
+    for (let i = 0; i < 90; i++) {
+      await sleep(8000);
+      const r = await (await gh(`/repos/${repo}/actions/runs?event=push&per_page=5`)).json();
+      const run = (r.workflow_runs || []).find(x => new Date(x.created_at) > t0);
+      if (!run) continue;
+      log(`Job ${run.status}${run.conclusion ? ': ' + run.conclusion : '…'}`);
+      if (run.status === 'completed') {
+        const name = f.name.replace(/\.apk$/i, '').replace(/[^\w.\-]/g, '_');
+        return log(run.conclusion === 'success'
+          ? `Done. <a href="https://github.com/${repo}/tree/HEAD/decompiled/${name}">Open decompiled source</a>`
+          : `<span class="err">Job failed.</span> <a href="${run.html_url}">View logs</a>`);
+      }
+    }
+    log('Still running. Check the Actions tab on GitHub.');
+  } catch (e) { log('<span class="err">' + e.message + '</span>'); }
+  finally { $('go').disabled = false; }
+};
+</script>
+</body>
+</html>
